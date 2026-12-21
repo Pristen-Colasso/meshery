@@ -503,6 +503,192 @@ func TestDefaultLocalProviderSaveK8sContextNilMesheryInstanceID(t *testing.T) {
 	}
 }
 
+func newDefaultLocalProviderSaveK8sContextTestProvider(t *testing.T, migrateConnections, migrateContexts bool) (*DefaultLocalProvider, *gorm.DB) {
+	t.Helper()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open in-memory database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("failed to inspect sqlite handle: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	if migrateConnections {
+		if err := db.AutoMigrate(&connections.Connection{}); err != nil {
+			t.Fatalf("failed to migrate connections: %v", err)
+		}
+	}
+	if migrateContexts {
+		if err := db.AutoMigrate(&K8sContext{}); err != nil {
+			t.Fatalf("failed to migrate k8s contexts: %v", err)
+		}
+	}
+
+	dbHandler := &database.Handler{DB: db}
+	provider := &DefaultLocalProvider{
+		ConnectionPersister: &ConnectionPersister{DB: dbHandler},
+	}
+	if migrateContexts {
+		provider.MesheryK8sContextPersister = &MesheryK8sContextPersister{DB: dbHandler}
+	}
+	return provider, db
+}
+
+func TestDefaultLocalProviderSaveK8sContextNilContextPersister(t *testing.T) {
+	provider, db := newDefaultLocalProviderSaveK8sContextTestProvider(t, true, false)
+
+	ctx := K8sContext{
+		ID:      "ctx-nil-persister",
+		Name:    "nil-persister",
+		Server:  "https://127.0.0.1:6443",
+		Cluster: map[string]interface{}{"server": "https://127.0.0.1:6443"},
+		Auth:    map[string]interface{}{"token": "test"},
+	}
+
+	connection, err := provider.SaveK8sContext("", ctx, nil)
+	if err != nil {
+		t.Fatalf("SaveK8sContext failed with nil context persister: %v", err)
+	}
+	if connection.ID == uuid.Nil {
+		t.Fatal("expected persisted connection to have a non-nil UUID")
+	}
+
+	var persisted connections.Connection
+	if err := db.First(&persisted, "id = ?", connection.ID).Error; err != nil {
+		t.Fatalf("expected connection to be persisted with nil context persister: %v", err)
+	}
+}
+
+func TestDefaultLocalProviderSaveK8sContextContextPersistenceSuccess(t *testing.T) {
+	provider, db := newDefaultLocalProviderSaveK8sContextTestProvider(t, true, true)
+
+	ctx := K8sContext{
+		ID:      "ctx-success",
+		Name:    "success",
+		Server:  "https://127.0.0.1:6443",
+		Cluster: map[string]interface{}{"server": "https://127.0.0.1:6443"},
+		Auth:    map[string]interface{}{"token": "test"},
+	}
+
+	connection, err := provider.SaveK8sContext("", ctx, nil)
+	if err != nil {
+		t.Fatalf("SaveK8sContext failed: %v", err)
+	}
+	if connection.ID == uuid.Nil {
+		t.Fatal("expected persisted connection to have a non-nil UUID")
+	}
+
+	var persisted K8sContext
+	if err := db.First(&persisted, "id = ?", ctx.ID).Error; err != nil {
+		t.Fatalf("expected context to be persisted: %v", err)
+	}
+	if persisted.ConnectionID != connection.ID.String() {
+		t.Fatalf(
+			"expected context connection ID %q, got %q",
+			connection.ID,
+			persisted.ConnectionID,
+		)
+	}
+}
+
+func TestDefaultLocalProviderSaveK8sContextDirectAlreadyPersisted(t *testing.T) {
+	provider, db := newDefaultLocalProviderSaveK8sContextTestProvider(t, true, true)
+
+	ctx := K8sContext{
+		ID:      "ctx-already-persisted",
+		Name:    "already-persisted",
+		Server:  "https://127.0.0.1:6443",
+		Cluster: map[string]interface{}{"server": "https://127.0.0.1:6443"},
+		Auth:    map[string]interface{}{"token": "test"},
+	}
+	if err := db.Create(&ctx).Error; err != nil {
+		t.Fatalf("failed to seed existing context: %v", err)
+	}
+
+	connection, err := provider.SaveK8sContext("", ctx, nil)
+	if err != nil {
+		t.Fatalf("expected direct ErrContextAlreadyPersisted to be benign: %v", err)
+	}
+	if connection.ID == uuid.Nil {
+		t.Fatal("expected connection to be returned for an already-persisted context")
+	}
+}
+
+func TestDefaultLocalProviderSaveK8sContextWrappedAlreadyPersisted(t *testing.T) {
+	provider, db := newDefaultLocalProviderSaveK8sContextTestProvider(t, true, true)
+
+	ctx := K8sContext{
+		ID:      "ctx-wrapped-already-persisted",
+		Name:    "wrapped-already-persisted",
+		Server:  "https://127.0.0.1:6443",
+		Cluster: map[string]interface{}{"server": "https://127.0.0.1:6443"},
+		Auth:    map[string]interface{}{"token": "test"},
+	}
+
+	const callbackName = "issue26323:wrapped-already-persisted"
+	if err := db.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "k8s_contexts" {
+			tx.AddError(fmt.Errorf("wrapped context persistence: %w", ErrContextAlreadyPersisted))
+		}
+	}); err != nil {
+		t.Fatalf("failed to register wrapped sentinel callback: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Callback().Create().Remove(callbackName) })
+
+	connection, err := provider.SaveK8sContext("", ctx, nil)
+	if err != nil {
+		t.Fatalf("expected wrapped ErrContextAlreadyPersisted to be benign: %v", err)
+	}
+	if connection.ID == uuid.Nil {
+		t.Fatal("expected connection to be returned for a wrapped already-persisted error")
+	}
+}
+
+func TestDefaultLocalProviderSaveK8sContextContextDatabaseFailure(t *testing.T) {
+	provider, db := newDefaultLocalProviderSaveK8sContextTestProvider(t, true, true)
+	if err := db.Migrator().DropTable(&K8sContext{}); err != nil {
+		t.Fatalf("failed to drop k8s contexts table: %v", err)
+	}
+
+	ctx := K8sContext{
+		ID:      "ctx-database-failure",
+		Name:    "database-failure",
+		Server:  "https://127.0.0.1:6443",
+		Cluster: map[string]interface{}{"server": "https://127.0.0.1:6443"},
+		Auth:    map[string]interface{}{"token": "test"},
+	}
+
+	connection, err := provider.SaveK8sContext("", ctx, nil)
+	if err == nil {
+		t.Fatal("expected genuine context database failure to be propagated")
+	}
+	if connection.ID != uuid.Nil {
+		t.Fatal("expected zero connection on context persistence failure")
+	}
+
+	generatedID, err := K8sContextGenerateID(ctx)
+	if err != nil {
+		t.Fatalf("failed to derive expected connection ID: %v", err)
+	}
+	connectionID := uuid.FromStringOrNil(generatedID)
+	var persisted connections.Connection
+	if err := db.First(&persisted, "id = ?", connectionID).Error; err != nil {
+		t.Fatalf("expected connection persistence to succeed before context failure: %v", err)
+	}
+
+	var connectionCount int64
+	if err := db.Model(&connections.Connection{}).Count(&connectionCount).Error; err != nil {
+		t.Fatalf("failed to count persisted connections: %v", err)
+	}
+	if connectionCount != 1 {
+		t.Fatalf("expected connection persistence to succeed before context failure, got %d connections", connectionCount)
+	}
+}
+
 func TestSeedContentSeedsDefaultOrganizationOnCatalogFailures(t *testing.T) {
 	tests := []struct {
 		name           string

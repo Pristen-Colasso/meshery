@@ -777,7 +777,10 @@ func (l *DefaultLocalProvider) SaveK8sContext(_ string, k8sContext K8sContext, a
 	k8sContext.ConnectionID = connID.String()
 
 	if l.MesheryK8sContextPersister != nil {
-		_, _ = l.MesheryK8sContextPersister.SaveMesheryK8sContext(k8sContext)
+		_, err := l.MesheryK8sContextPersister.SaveMesheryK8sContext(k8sContext)
+		if err != nil && !stderrors.Is(err, ErrContextAlreadyPersisted) {
+			return connections.Connection{}, err
+		}
 	}
 	return *connectionCreated, nil
 }
